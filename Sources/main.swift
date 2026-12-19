@@ -117,8 +117,11 @@ final class DockToggle: NSObject, NSApplicationDelegate {
                 }
                 return
             } else {
+                // Dock (or the user) has already restored this window.
+                // Do not immediately minimize it again during the same click.
                 minimizedWindowByPID.removeValue(forKey: processID)
             }
+            return
         }
 
         guard let focusedWindow = focusedWindow(of: frontmostApp) else { return }
