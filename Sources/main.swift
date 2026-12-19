@@ -252,33 +252,14 @@ final class DockToggle: NSObject, NSApplicationDelegate {
     }
 
     private func isSafeToMinimize(_ window: AXUIElement) -> Bool {
-        let (buttonError, buttonValue) = copyAttribute(window, kAXMinimizeButtonAttribute)
-        if buttonError == .success, let buttonValue, CFGetTypeID(buttonValue) == AXUIElementGetTypeID() {
-            let button = buttonValue as! AXUIElement
-            let (enabledError, enabled) = copyAttribute(button, kAXEnabledAttribute)
-            if enabledError == .success, (enabled as? Bool) == false { return false }
-        }
-        guard let frame = axFrame(window), let primary = NSScreen.screens.first else { return false }
-        let screens = NSScreen.screens.map {
-            CGRect(x: $0.frame.minX, y: primary.frame.maxY - $0.frame.maxY, width: $0.frame.width, height: $0.frame.height)
-        }
-        guard let screen = screens.max(by: { overlap($0, frame) < overlap($1, frame) }), overlap(screen, frame) > 0 else { return false }
-        return !frame.insetBy(dx: -2, dy: -2).contains(screen)
-    }
-
-    private func overlap(_ a: CGRect, _ b: CGRect) -> CGFloat {
-        let intersection = a.intersection(b)
-        return intersection.isNull ? 0 : intersection.width * intersection.height
-    }
-
-    private func axFrame(_ window: AXUIElement) -> CGRect? {
-        let (pe, pv) = copyAttribute(window, kAXPositionAttribute)
-        let (se, sv) = copyAttribute(window, kAXSizeAttribute)
-        guard pe == .success, se == .success, let pv, let sv,
-              CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
-        var origin = CGPoint.zero, size = CGSize.zero
-        guard AXValueGetValue(pv as! AXValue, .cgPoint, &origin), AXValueGetValue(sv as! AXValue, .cgSize, &size) else { return nil }
-        return CGRect(origin: origin, size: size)
+        // Не оцениваем полноэкранность по размеру: обычное развёрнутое окно
+        // тоже может занимать весь экран. Проверяем реальную доступность Minimize.
+        let (buttonError, value) = copyAttribute(window, kAXMinimizeButtonAttribute)
+        guard buttonError == .success, let value,
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
+        let button = value as! AXUIElement
+        let (enabledError, enabled) = copyAttribute(button, kAXEnabledAttribute)
+        return enabledError == .success && (enabled as? Bool) == true
     }
 }
 
