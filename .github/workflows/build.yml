@@ -1,0 +1,45 @@
+name: Build DockToggle
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Sources/**"
+      - "Info.plist"
+      - ".github/workflows/build.yml"
+
+jobs:
+  build:
+    # GitHub-hosted Intel macOS runner. Produces an x86_64 app.
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build DockToggle
+        run: |
+          set -euo pipefail
+          mkdir -p build/DockToggle.app/Contents/MacOS
+          swiftc -O -target x86_64-apple-macos13.0 \
+            Sources/main.swift \
+            -framework AppKit \
+            -framework ApplicationServices \
+            -framework CoreGraphics \
+            -o build/DockToggle.app/Contents/MacOS/DockToggle
+          cp Info.plist build/DockToggle.app/Contents/Info.plist
+          plutil -lint build/DockToggle.app/Contents/Info.plist
+          file build/DockToggle.app/Contents/MacOS/DockToggle
+
+      - name: Package app
+        run: |
+          cd build
+          ditto -c -k --sequesterRsrc --keepParent DockToggle.app DockToggle-intel.zip
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: DockToggle-intel
+          path: build/DockToggle-intel.zip
+          if-no-files-found: error
+          retention-days: 14
