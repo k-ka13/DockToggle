@@ -156,7 +156,8 @@ final class DockToggle: NSObject, NSApplicationDelegate {
 
     private func focusedWindow(of app: NSRunningApplication) -> AXUIElement? {
         let appElement = AXUIElementCreateApplication(app.processIdentifier)
-        return attribute(appElement, kAXFocusedWindowAttribute) as? AXUIElement
+        guard let value = attribute(appElement, kAXFocusedWindowAttribute) else { return nil }
+        return value as! AXUIElement
     }
 
     private func isMinimized(_ window: AXUIElement) -> Bool {
