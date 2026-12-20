@@ -29,6 +29,9 @@ jobs:
             -o build/DockToggle.app/Contents/MacOS/DockToggle
           cp Info.plist build/DockToggle.app/Contents/Info.plist
           plutil -lint build/DockToggle.app/Contents/Info.plist
+          # SMAppService requires a code-signed app. Use an ad-hoc signature (no Developer ID needed).
+          codesign --force --deep --sign - --timestamp=none build/DockToggle.app
+          codesign --verify --deep --strict --verbose=2 build/DockToggle.app
           file build/DockToggle.app/Contents/MacOS/DockToggle
 
       - name: Package app
