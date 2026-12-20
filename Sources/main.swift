@@ -172,7 +172,7 @@ final class DockToggle: NSObject, NSApplicationDelegate {
         AXUIElementSetMessagingTimeout(element, 0.5)
         guard let value = attribute(element, kAXFocusedWindowAttribute),
               CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return value as! AXUIElement
+        return (value as! AXUIElement)
     }
 
     private func isMinimized(_ window: AXUIElement) -> Bool {
@@ -180,12 +180,11 @@ final class DockToggle: NSObject, NSApplicationDelegate {
     }
 
     private func canMinimize(_ window: AXUIElement) -> Bool {
-        // If AX exposes a disabled Minimize button (usually full-screen), don't minimize.
-        // If the app doesn't expose this optional button, keep the working toggle behavior.
+        // A missing AX minimize button is not a reason to block the working toggle.
         guard let value = attribute(window, kAXMinimizeButtonAttribute),
-              CFGetTypeID(value) == AXUIElementGetTypeID(),
-              let button = value as! AXUIElement,
-              let enabled = attribute(button, kAXEnabledAttribute) as? Bool else { return true }
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return true }
+        let button = value as! AXUIElement
+        guard let enabled = attribute(button, kAXEnabledAttribute) as? Bool else { return true }
         return enabled
     }
 }
