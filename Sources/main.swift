@@ -10,20 +10,32 @@ enum LoginItem {
     static func registerIfNeeded() {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let service = SMAppService.mainApp
+
         switch service.status {
         case .enabled:
             UserDefaults.standard.removeObject(forKey: promptedKey)
+            return
         case .requiresApproval:
             notifyApprovalNeeded()
-        case .notFound:
-            NSLog("DockToggle: login item not found.")
-        case .notRegistered:
-            do { try service.register() }
-            catch { NSLog("DockToggle: login item registration failed: %@", error.localizedDescription) }
-            if service.status == .requiresApproval { notifyApprovalNeeded() }
-            else if service.status != .enabled { NSLog("DockToggle: login item status: %d", service.status.rawValue) }
+            return
+        case .notFound, .notRegistered:
+            do {
+                try service.register()
+            } catch {
+                NSLog("DockToggle: login registration failed: %@", error.localizedDescription)
+            }
         @unknown default:
-            NSLog("DockToggle: unknown login item status: %d", service.status.rawValue)
+            NSLog("DockToggle: unknown login status: %d", service.status.rawValue)
+            return
+        }
+
+        switch service.status {
+        case .enabled:
+            NSLog("DockToggle: login item registered.")
+        case .requiresApproval:
+            notifyApprovalNeeded()
+        default:
+            NSLog("DockToggle: login item not enabled (status %d).", service.status.rawValue)
         }
     }
 
@@ -37,7 +49,9 @@ enum LoginItem {
             alert.informativeText = "Включите DockToggle в System Settings → General → Login Items."
             alert.addButton(withTitle: "Открыть настройки")
             alert.addButton(withTitle: "Позже")
-            if alert.runModal() == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
+            if alert.runModal() == .alertFirstButtonReturn {
+                SMAppService.openSystemSettingsLoginItems()
+            }
         }
     }
 }
@@ -49,40 +63,36 @@ private func acquireInstanceLock() -> Int32? {
 }
 
 final class DockToggle: NSObject, NSApplicationDelegate {
-    private enum Action { case minimize(AXUIElement), restore(AXUIElement) }
-    private struct Pending { let pid: pid_t; let action: Action; let point: CGPoint; let time: TimeInterval }
-    private enum Minimized { case yes, no, gone, unknown }
-
-    private let subrole = "AXApplicationDockItem"
-    private let delay: TimeInterval = 0.12
-    private let dockBand: CGFloat = 200
-    private let axTimeout: Float = 0.2
-    private let axBudget: TimeInterval = 0.4
-    private let systemElement = AXUIElementCreateSystemWide()
-    private var monitor: Any?
+    private let dockSubrole = "AXApplicationDockItem"
+    private var mouseMonitor: Any?
     private var terminationObserver: NSObjectProtocol?
-    private var pending: Pending?
-    private var generation = 0
-    private var deadline = TimeInterval.infinity
-    private var minimized: [pid_t: [AXUIElement]] = [:]
+    private var minimizedWindowByPID: [pid_t: AXUIElement] = [:]
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        NSLog("DockToggle: started.")
         requestAccessibility()
         LoginItem.registerIfNeeded()
-        setTimeout(systemElement)
-        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] in self?.handle($0) }
-        if monitor == nil { NSLog("DockToggle: global mouse monitor unavailable.") }
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] _ in
+            self?.handleDockClick()
+        }
+        if mouseMonitor == nil {
+            NSLog("DockToggle: could not install global mouse monitor.")
+        }
         terminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.minimized.removeValue(forKey: app.processIdentifier)
+            self?.minimizedWindowByPID.removeValue(forKey: app.processIdentifier)
         }
     }
 
     func applicationWillTerminate(_ note: Notification) {
-        if let monitor { NSEvent.removeMonitor(monitor) }
-        if let terminationObserver { NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver) }
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        if let terminationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver)
+        }
     }
 
     private func requestAccessibility() {
@@ -92,181 +102,98 @@ final class DockToggle: NSObject, NSApplicationDelegate {
         NSLog("DockToggle: enable it in System Settings > Privacy & Security > Accessibility.")
     }
 
-    private func handle(_ event: NSEvent) {
-        if event.type == .leftMouseDown { mouseDown(event) }
-        else if event.type == .leftMouseUp { mouseUp() }
-    }
+    private func handleDockClick() {
+        guard AXIsProcessTrusted(),
+              let screen = NSScreen.screens.first(where: { $0.frame.origin == .zero }) else { return }
 
-    private func mouseDown(_ event: NSEvent) {
-        pending = nil
-        generation &+= 1
-        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-              AXIsProcessTrusted() else { return }
-        let point = NSEvent.mouseLocation
-        guard isInDockZone(point) else { return }
-        beginBudget()
-        guard let item = dockItem(at: point), let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              app.bundleIdentifier != "com.apple.dock", matches(item, app) else { return }
-        let pid = app.processIdentifier
-        let appElement = AXUIElementCreateApplication(pid)
-        setTimeout(appElement)
-        let action: Action
-        if let window = focusedWindow(appElement) { action = .minimize(window) }
-        else if visibleWindowState(appElement) == false, let window = lastMinimizedWindow(pid) { action = .restore(window) }
-        else { return }
-        pending = Pending(pid: pid, action: action, point: point, time: ProcessInfo.processInfo.systemUptime)
-    }
+        let mouse = NSEvent.mouseLocation
+        let point = CGPoint(x: mouse.x, y: screen.frame.maxY - mouse.y)
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, 0.5)
 
-    private func mouseUp() {
-        guard let item = pending else { return }
-        pending = nil
-        let point = NSEvent.mouseLocation
-        guard hypot(point.x - item.point.x, point.y - item.point.y) < 10,
-              ProcessInfo.processInfo.systemUptime - item.time < 2 else { return }
-        let token = generation
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, token == self.generation else { return }
-            self.perform(item)
-        }
-    }
-
-    private func perform(_ item: Pending) {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == item.pid else { return }
-        beginBudget()
-        let app = AXUIElementCreateApplication(item.pid)
-        setTimeout(app)
-        switch item.action {
-        case .minimize(let window):
-            guard minimizedState(window) == .no else { return }
-            let result = setMinimized(window, true)
-            if result == .success { remember(window, pid: item.pid) }
-            else { NSLog("DockToggle: minimize failed (AX %d).", result.rawValue) }
-        case .restore(let window):
-            guard visibleWindowState(app) == false, minimizedState(window) == .yes else { return }
-            let result = setMinimized(window, false)
-            guard result == .success else {
-                NSLog("DockToggle: restore failed (AX %d).", result.rawValue)
-                return
-            }
-            forget(window, pid: item.pid)
-            let raiseResult = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-            if raiseResult != .success { NSLog("DockToggle: raise failed (AX %d).", raiseResult.rawValue) }
-        }
-    }
-
-    private func remember(_ window: AXUIElement, pid: pid_t) {
-        var list = minimized[pid] ?? []
-        list.removeAll { CFEqual($0, window) }
-        list.append(window)
-        minimized[pid] = list
-    }
-
-    private func forget(_ window: AXUIElement, pid: pid_t) {
-        guard var list = minimized[pid] else { return }
-        list.removeAll { CFEqual($0, window) }
-        minimized[pid] = list.isEmpty ? nil : list
-    }
-
-    private func lastMinimizedWindow(_ pid: pid_t) -> AXUIElement? {
-        guard let list = minimized[pid] else { return nil }
-        let states = list.map { ($0, minimizedState($0)) }
-        let valid = states.filter { $0.1 == .yes || $0.1 == .unknown }.map { $0.0 }
-        minimized[pid] = valid.isEmpty ? nil : valid
-        return states.last(where: { $0.1 == .yes })?.0
-    }
-
-    private func isInDockZone(_ point: NSPoint) -> Bool {
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(point, $0.frame, false) }) else { return false }
-        let frame = screen.frame, visible = screen.visibleFrame
-        if point.x < visible.minX || point.x > visible.maxX || point.y < visible.minY { return true }
-        return point.x - frame.minX < dockBand || frame.maxX - point.x < dockBand || point.y - frame.minY < dockBand
-    }
-
-    private func dockItem(at point: NSPoint) -> AXUIElement? {
-        guard let primary = NSScreen.screens.first, ProcessInfo.processInfo.systemUptime < deadline else { return nil }
         var hit: AXUIElement?
-        let y = Float(primary.frame.maxY - point.y)
-        guard AXUIElementCopyElementAtPosition(systemElement, Float(point.x), y, &hit) == .success,
-              let item = hit, attribute(item, kAXSubroleAttribute) as? String == subrole else { return nil }
-        return item
-    }
+        guard AXUIElementCopyElementAtPosition(system, Float(point.x), Float(point.y), &hit) == .success,
+              let dockItem = hit,
+              attribute(dockItem, kAXSubroleAttribute) as? String == dockSubrole,
+              let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier != Bundle.main.bundleIdentifier,
+              app.bundleIdentifier != "com.apple.dock" else { return }
 
-    private func matches(_ item: AXUIElement, _ app: NSRunningApplication) -> Bool {
-        if let url = attribute(item, kAXURLAttribute) as? URL, let appURL = app.bundleURL {
-            return url.standardizedFileURL == appURL.standardizedFileURL
+        let clickedURL = (attribute(dockItem, kAXURLAttribute) as? URL)?.standardizedFileURL
+        let clickedTitle = attribute(dockItem, kAXTitleAttribute) as? String
+        let appURL = app.bundleURL?.standardizedFileURL
+        let urlMatches = clickedURL != nil && clickedURL == appURL
+        let titleMatches = clickedTitle != nil && clickedTitle == app.localizedName
+        guard urlMatches || titleMatches else { return }
+
+        let pid = app.processIdentifier
+        if let previous = minimizedWindowByPID[pid] {
+            if isMinimized(previous) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    guard let self,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                    let result = AXUIElementSetAttributeValue(
+                        previous, kAXMinimizedAttribute as CFString, kCFBooleanFalse
+                    )
+                    if result == .success { self.minimizedWindowByPID.removeValue(forKey: pid) }
+                    else { NSLog("DockToggle: restore failed (AX %d).", result.rawValue) }
+                }
+            } else {
+                minimizedWindowByPID.removeValue(forKey: pid)
+            }
+            return
         }
-        return (attribute(item, kAXTitleAttribute) as? String) == app.localizedName
-    }
 
-    private func copyAttribute(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
-        guard ProcessInfo.processInfo.systemUptime < deadline else { return (.cannotComplete, nil) }
-        var value: CFTypeRef?
-        let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
-        return (error, error == .success ? value : nil)
-    }
+        guard let window = focusedWindow(of: app), canMinimize(window) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self,
+                  let current = NSWorkspace.shared.frontmostApplication,
+                  current.processIdentifier == pid,
+                  !current.isTerminated else { return }
 
-    private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? { copyAttribute(element, name).1 }
-
-    private func setMinimized(_ window: AXUIElement, _ value: Bool) -> AXError {
-        guard ProcessInfo.processInfo.systemUptime < deadline else { return .cannotComplete }
-        return AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, value ? kCFBooleanTrue : kCFBooleanFalse)
-    }
-
-    private func setTimeout(_ element: AXUIElement) {
-        let error = AXUIElementSetMessagingTimeout(element, axTimeout)
-        if error != .success { NSLog("DockToggle: set AX timeout failed (%d).", error.rawValue) }
-    }
-
-    private func beginBudget() { deadline = ProcessInfo.processInfo.systemUptime + axBudget }
-
-    private func minimizedState(_ window: AXUIElement) -> Minimized {
-        let (error, value) = copyAttribute(window, kAXMinimizedAttribute)
-        if error == .invalidUIElement { return .gone }
-        guard error == .success, let flag = value as? Bool else { return .unknown }
-        return flag ? .yes : .no
-    }
-
-    private func visibleWindowState(_ app: AXUIElement) -> Bool? {
-        let (error, value) = copyAttribute(app, kAXWindowsAttribute)
-        guard error == .success, let windows = value as? [AXUIElement] else { return nil }
-        var unknown = false
-        for window in windows {
-            switch minimizedState(window) {
-            case .no: return true
-            case .unknown: unknown = true
-            case .yes, .gone: continue
+            let result = AXUIElementSetAttributeValue(
+                window, kAXMinimizedAttribute as CFString, kCFBooleanTrue
+            )
+            if result == .success {
+                self.minimizedWindowByPID[pid] = window
+            } else {
+                NSLog("DockToggle: minimize failed (AX %d).", result.rawValue)
             }
         }
-        return unknown ? nil : false
     }
 
-    private func focusedWindow(_ app: AXUIElement) -> AXUIElement? {
-        for name in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
-            guard let value = attribute(app, name),
-                  CFGetTypeID(value) == AXUIElementGetTypeID() else { continue }
-            let window = value as! AXUIElement
-            if minimizedState(window) == .no && isSafeToMinimize(window) { return window }
-        }
-        return nil
+    private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
     }
 
-    private func isSafeToMinimize(_ window: AXUIElement) -> Bool {
-        // Не оцениваем полноэкранность по размеру: обычное развёрнутое окно
-        // тоже может занимать весь экран. Проверяем реальную доступность Minimize.
-        let (buttonError, value) = copyAttribute(window, kAXMinimizeButtonAttribute)
-        guard buttonError == .success, let value,
-              CFGetTypeID(value) == AXUIElementGetTypeID() else { return false }
-        let button = value as! AXUIElement
-        let (enabledError, enabled) = copyAttribute(button, kAXEnabledAttribute)
-        return enabledError == .success && (enabled as? Bool) == true
+    private func focusedWindow(of app: NSRunningApplication) -> AXUIElement? {
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.5)
+        guard let value = attribute(element, kAXFocusedWindowAttribute),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return value as? AXUIElement
+    }
+
+    private func isMinimized(_ window: AXUIElement) -> Bool {
+        (attribute(window, kAXMinimizedAttribute) as? Bool) == true
+    }
+
+    private func canMinimize(_ window: AXUIElement) -> Bool {
+        // If AX exposes a disabled Minimize button (usually full-screen), don't minimize.
+        // If the app doesn't expose this optional button, keep the working toggle behavior.
+        guard let value = attribute(window, kAXMinimizeButtonAttribute),
+              CFGetTypeID(value) == AXUIElementGetTypeID(),
+              let button = value as? AXUIElement,
+              let enabled = attribute(button, kAXEnabledAttribute) as? Bool else { return true }
+        return enabled
     }
 }
 
 let instanceLock = acquireInstanceLock()
 guard instanceLock != nil else { exit(0) }
-let app = NSApplication.shared
+let application = NSApplication.shared
 let delegate = DockToggle()
-app.setActivationPolicy(.accessory)
-app.delegate = delegate
-app.run()
+application.setActivationPolicy(.accessory)
+application.delegate = delegate
+application.run()
