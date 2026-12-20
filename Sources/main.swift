@@ -172,7 +172,7 @@ final class DockToggle: NSObject, NSApplicationDelegate {
         AXUIElementSetMessagingTimeout(element, 0.5)
         guard let value = attribute(element, kAXFocusedWindowAttribute),
               CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return value as? AXUIElement
+        return value as! AXUIElement
     }
 
     private func isMinimized(_ window: AXUIElement) -> Bool {
@@ -184,7 +184,7 @@ final class DockToggle: NSObject, NSApplicationDelegate {
         // If the app doesn't expose this optional button, keep the working toggle behavior.
         guard let value = attribute(window, kAXMinimizeButtonAttribute),
               CFGetTypeID(value) == AXUIElementGetTypeID(),
-              let button = value as? AXUIElement,
+              let button = value as! AXUIElement,
               let enabled = attribute(button, kAXEnabledAttribute) as? Bool else { return true }
         return enabled
     }
