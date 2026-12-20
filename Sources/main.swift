@@ -3,10 +3,8 @@ import ApplicationServices
 import Foundation
 import ServiceManagement
 import Darwin
-
 enum LoginItem {
     private static let promptedKey = "loginItemApprovalPromptShown"
-
     static func registerIfNeeded() {
         guard Bundle.main.bundleURL.pathExtension == "app" else {
             NSLog("DockToggle: launch item requires an .app bundle.")
@@ -15,16 +13,13 @@ enum LoginItem {
         let service = SMAppService.mainApp
         if service.status == .enabled { return }
         if service.status == .requiresApproval { notifyApprovalNeeded(); return }
-
         do { try service.register() }
         catch { NSLog("DockToggle: login registration failed: %@", error.localizedDescription) }
-
         if service.status == .requiresApproval { notifyApprovalNeeded() }
         else if service.status != .enabled {
             NSLog("DockToggle: login item is not enabled (status %d).", service.status.rawValue)
         }
     }
-
     private static func notifyApprovalNeeded() {
         guard !UserDefaults.standard.bool(forKey: promptedKey) else { return }
         UserDefaults.standard.set(true, forKey: promptedKey)
@@ -39,14 +34,12 @@ enum LoginItem {
         }
     }
 }
-
 private func acquireInstanceLock() -> Int32? {
     let path = NSTemporaryDirectory() + "local.docktoggle.lock"
     let fd = open(path, O_CREAT | O_RDWR, 0o600)
     guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { return nil }
     return fd
 }
-
 final class DockToggle: NSObject, NSApplicationDelegate {
     private enum Action { case minimize(AXUIElement), restore(AXUIElement) }
     private struct Pending {
@@ -56,7 +49,6 @@ final class DockToggle: NSObject, NSApplicationDelegate {
         let time: TimeInterval
     }
     private enum WindowState { case minimized, visible, gone, unknown }
-
     private let dockSubrole = "AXApplicationDockItem"
     private let clickDelay: TimeInterval = 0.14
     private let mouseTolerance: CGFloat = 10
@@ -69,18 +61,16 @@ final class DockToggle: NSObject, NSApplicationDelegate {
     private var generation = 0
     private var deadline = TimeInterval.infinity
     private var minimizedWindows: [pid_t: [AXUIElement]] = [:]
-
+    private var lastActionTime: [pid_t: TimeInterval] = [:]
     func applicationDidFinishLaunching(_ note: Notification) {
         NSLog("DockToggle: started.")
         requestAccessibility()
         LoginItem.registerIfNeeded()
         setTimeout(systemElement)
-
         mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] in
             self?.handle($0)
         }
         if mouseMonitor == nil { NSLog("DockToggle: global mouse monitor unavailable.") }
-
         terminationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -88,7 +78,6 @@ final class DockToggle: NSObject, NSApplicationDelegate {
             self?.minimizedWindows.removeValue(forKey: app.processIdentifier)
         }
     }
-
     func applicationWillTerminate(_ note: Notification) {
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         if let terminationObserver { NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver) }
@@ -116,24 +105,20 @@ final class DockToggle: NSObject, NSApplicationDelegate {
         let point = NSEvent.mouseLocation
         beginAXBudget()
         guard let item = dockItem(at: point),
-              let app = NSWorkspace.shared.frontmostApplication,
+              let app = runningApp(for: item),
               app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
-              app.bundleIdentifier != "com.apple.dock",
-              dockItem(item, matches: app) else { return }
-
+              app.bundleIdentifier != "com.apple.dock" else { return }
         let pid = app.processIdentifier
+        if ProcessInfo.processInfo.systemUptime - (lastActionTime[pid] ?? -.infinity) < 0.35 { return }
         let appElement = AXUIElementCreateApplication(pid)
         setTimeout(appElement)
-
         let action: Action
-        if let window = focusedVisibleWindow(of: appElement) {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+           let window = focusedVisibleWindow(of: appElement) {
             action = .minimize(window)
-        } else if visibleWindowState(appElement) == false,
-                  let window = lastMinimizedWindow(pid) {
+        } else if let window = lastMinimizedWindow(pid) {
             action = .restore(window)
-        } else {
-            return
-        }
+        } else { return }
         pending = Pending(pid: pid, action: action, point: point,
                           time: ProcessInfo.processInfo.systemUptime)
     }
@@ -153,30 +138,31 @@ final class DockToggle: NSObject, NSApplicationDelegate {
     }
 
     private func perform(_ click: Pending) {
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == click.pid else { return }
         beginAXBudget()
+        guard let runningApp = NSRunningApplication(processIdentifier: click.pid), !runningApp.isTerminated else { return }
         let app = AXUIElementCreateApplication(click.pid)
         setTimeout(app)
-
         switch click.action {
         case .minimize(let window):
-            guard windowState(window) == .visible else { return }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == click.pid,
+                  windowState(window) == .visible else { return }
             let result = setMinimized(window, true)
-            if result == .success { remember(window, pid: click.pid) }
-            else { NSLog("DockToggle: minimize failed (AX %d).", result.rawValue) }
-
+            if result == .success {
+                remember(window, pid: click.pid)
+                lastActionTime[click.pid] = ProcessInfo.processInfo.systemUptime
+            } else { NSLog("DockToggle: minimize failed (AX %d).", result.rawValue) }
         case .restore(let window):
-            // Dock may already have restored it. Never issue a second restore in that case.
-            guard visibleWindowState(app) == false,
-                  windowState(window) == .minimized else { return }
+            guard visibleWindowState(app) == false, windowState(window) == .minimized else { return }
+            runningApp.activate(options: [.activateIgnoringOtherApps])
             let result = setMinimized(window, false)
             guard result == .success else {
                 NSLog("DockToggle: restore failed (AX %d).", result.rawValue)
                 return
             }
             forget(window, pid: click.pid)
-            let raiseResult = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-            if raiseResult != .success { NSLog("DockToggle: raise failed (AX %d).", raiseResult.rawValue) }
+            lastActionTime[click.pid] = ProcessInfo.processInfo.systemUptime
+            let raised = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            if raised != .success { NSLog("DockToggle: raise failed (AX %d).", raised.rawValue) }
         }
     }
 
@@ -212,11 +198,14 @@ final class DockToggle: NSObject, NSApplicationDelegate {
         return item
     }
 
-    private func dockItem(_ item: AXUIElement, matches app: NSRunningApplication) -> Bool {
-        if let url = attribute(item, kAXURLAttribute) as? URL, let appURL = app.bundleURL {
-            return url.standardizedFileURL == appURL.standardizedFileURL
+    private func runningApp(for item: AXUIElement) -> NSRunningApplication? {
+        let apps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+        if let url = attribute(item, kAXURLAttribute) as? URL {
+            let path = url.standardizedFileURL.path
+            if let app = apps.first(where: { $0.bundleURL?.standardizedFileURL.path == path }) { return app }
         }
-        return (attribute(item, kAXTitleAttribute) as? String) == app.localizedName
+        guard let title = attribute(item, kAXTitleAttribute) as? String else { return nil }
+        return apps.first { $0.localizedName == title }
     }
 
     private func copyAttribute(_ element: AXUIElement, _ name: String) -> (AXError, CFTypeRef?) {
